@@ -209,6 +209,7 @@ class FcspDataUpdateCoordinator(DataUpdateCoordinator):
             update_interval=timedelta(seconds=scan_interval),
         )
         self._fcsp = fcsp
+        self._base_interval = timedelta(seconds=scan_interval)
         self._cache_store = cache_store
         self._last_update_dt = None
         self._fail_count = 0
@@ -226,12 +227,24 @@ class FcspDataUpdateCoordinator(DataUpdateCoordinator):
         import asyncio
         loop = asyncio.get_running_loop()
         try:
-            await loop.run_in_executor(None, self._fcsp.connect)
+            # Reuse the JWT from setup; fcsp-api refreshes it on expiry and re-logs in on 401.
+            # Logging in on every poll is needless load on the device's web server.
+            if not self._fcsp.access_token:
+                await loop.run_in_executor(None, self._fcsp.connect)
 
+            # GET-only polling. POST /api/v1/networkinfo is deliberately NOT called: it belongs
+            # to the device's Wi-Fi commissioning API, and on a Wi-Fi-connected unit the charger
+            # dropped off Wi-Fi within ~30 s of the first poll that included it (twice), the
+            # second time losing its saved network. The same login + these three GETs ran
+            # without a disconnect. Its only consumer was the "Raw Network Info" debug sensor.
             charger_info  = await loop.run_in_executor(None, self._fcsp.get_charger_info)
             config_status = await loop.run_in_executor(None, self._fcsp.get_config_status)
-            network_info  = await loop.run_in_executor(None, self._fcsp.get_network_info)
             inverter_info = await loop.run_in_executor(None, self._fcsp.get_inverter_info)
+
+            # chargerinfo includes the station's setup passcode. Drop it before it can reach
+            # the on-disk cache, the Raw Charger Data debug sensor, or entity attributes.
+            if isinstance(charger_info, dict):
+                charger_info.pop("passcode", None)
 
             inverter_info = normalize_inverter_states(inverter_info or [])
             inverter_info = clean_inverter_info_list(inverter_info)
@@ -240,13 +253,13 @@ class FcspDataUpdateCoordinator(DataUpdateCoordinator):
             self.home_integration_attached = bool(real_inverters)
             self._fail_count = 0
             self._offline = False
+            self.update_interval = self._base_interval
             self._last_update_dt = hass_dt.utcnow()
 
             fresh_data = {
                 "charger_info":  charger_info,
                 "inverter_info": real_inverters if real_inverters else None,
                 "config_status": config_status,
-                "network_info":  network_info,
             }
 
             if self._cache_store:
@@ -263,6 +276,12 @@ class FcspDataUpdateCoordinator(DataUpdateCoordinator):
             self._fail_count += 1
             if self._fail_count >= 3:
                 self._offline = True
+                # Back off while the device is unreachable (it can take 3-5 min to boot its
+                # web server): double the interval per failure, capped at 15 min.
+                self.update_interval = min(
+                    self._base_interval * 2 ** (self._fail_count - 2),
+                    max(self._base_interval, timedelta(minutes=15)),
+                )
             _LOGGER.warning(
                 "FCSP fetch failed (%d): %s — using cached data if available",
                 self._fail_count,

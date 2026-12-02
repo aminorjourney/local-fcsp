@@ -118,9 +118,6 @@ def _wifi_mac(info):
 def _ble_mac(info):
     return clean_string(info.get("bleAddr")) if info else None
 
-def _passcode(info):
-    return clean_string(info.get("passcode")) if info else None
-
 def _model_number(info):
     return clean_string(info.get("catalogNo")) if info else None
 
@@ -237,15 +234,6 @@ SENSORS: list[FcspSensorEntityDescription] = [
         icon="mdi:bluetooth",
         entity_category=EntityCategory.DIAGNOSTIC,
         value_fn=_ble_mac,
-        source_key="charger_info",
-        device_key="charge_station",
-    ),
-    FcspSensorEntityDescription(
-        key="charge_station_passcode",
-        name="Station Password",
-        icon="mdi:key-variant",
-        entity_category=EntityCategory.DIAGNOSTIC,
-        value_fn=_passcode,
         source_key="charger_info",
         device_key="charge_station",
     ),
@@ -370,17 +358,6 @@ SENSORS: list[FcspSensorEntityDescription] = [
         device_key=None,
         debug_only=True,
     ),
-    FcspSensorEntityDescription(
-        key="debug_raw_network",
-        name="Raw Network Info",
-        icon="mdi:access-point-network",
-        entity_category=EntityCategory.DIAGNOSTIC,
-        entity_registry_enabled_default=False,
-        value_fn=dump_json,
-        source_key="network_info",
-        device_key=None,
-        debug_only=True,
-    ),
 ]
 
 
@@ -417,6 +394,11 @@ async def cleanup_legacy_entities(hass: HomeAssistant, entry_id: str):
 
     # Also catch the old binary sensor
     legacy_ids.append(f"binary_sensor.power_cut_monitor_{entry_id}")
+
+    # Removed: Station Password exposed a secret in HA state/history; Raw Network Info depended
+    # on POST networkinfo, which is no longer polled (see coordinator).
+    for key in ("charge_station_passcode", "debug_raw_network"):
+        legacy_ids.append(f"local_fcsp_{key}_{entry_id}")
 
     removed = 0
     for unique_id in legacy_ids:
